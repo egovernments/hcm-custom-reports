@@ -13,7 +13,7 @@ from tqdm import tqdm
 # ============================================================================
 # CHAD REGISTRATION REPORT  (household index, single sheet, streaming)
 #
-# Source : si-household-index-v1  (one document per household)
+# Source : household-index-v1  (one document per household)
 # Output : 25 columns, one row per household - same columns as the
 #          household-member based registration report.
 #
@@ -43,7 +43,7 @@ parser.add_argument('--start_date', default='')
 parser.add_argument('--end_date', default='')
 parser.add_argument('--file_name', required=True)
 parser.add_argument('--scroll_size', type=int, default=int(os.getenv('HH_SCROLL_SIZE', '10000')),
-                    help='Hits per scroll page from si-household-index-v1 (default 10000)')
+                    help='Hits per scroll page from household-index-v1 (default 10000)')
 args = parser.parse_args()
 
 CAMPAIGN_IDENTIFIER = args.campaign_identifier
@@ -70,7 +70,7 @@ except Exception:
     pass
 
 # === CONSTANTS ===
-ES_HOUSEHOLD_INDEX = es_index_url("si-household-index-v1")
+ES_HOUSEHOLD_INDEX = es_index_url("household-index-v1")
 ES_SCROLL_API = es_scroll_url()
 
 # Same keep-alive as the cohort report. get_resp() retries non-200s for ~150s, so a
@@ -248,7 +248,7 @@ households = {}
 
 def fetch_households():
     """
-    Scroll si-household-index-v1 with the CLI-configured campaign filter. All ES
+    Scroll household-index-v1 with the CLI-configured campaign filter. All ES
     traffic goes through common_utils.get_resp(), with ?scroll=10m on the first
     request and on every scroll refresh.
     """
