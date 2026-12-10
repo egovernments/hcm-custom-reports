@@ -70,7 +70,7 @@ except Exception:
     pass
 
 # === CONSTANTS ===
-ES_HOUSEHOLD_INDEX = es_index_url("si-household-index-v1")
+ES_HOUSEHOLD_INDEX = es_index_url("household-index-v1")   #removed si
 ES_SCROLL_API = es_scroll_url()
 
 # Same keep-alive as the cohort report. get_resp() retries non-200s for ~150s, so a
