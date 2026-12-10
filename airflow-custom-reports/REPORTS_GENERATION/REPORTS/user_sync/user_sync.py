@@ -77,9 +77,9 @@ except Exception:
 # === CONSTANTS ===
 ES_SCROLL_API = es_scroll_url()
 
-STAFF_INDEX = es_index_url("si-project-staff-index-v1")
-TASK_INDEX = es_index_url("si-project-task-index-v1")
-STOCK_INDEX = es_index_url("si-stock-index-v1")
+STAFF_INDEX = es_index_url("project-staff-index-v1")  #removed si
+TASK_INDEX = es_index_url("project-task-index-v1")  #removed si
+STOCK_INDEX = es_index_url("stock-index-v1")   #removed si
 
 # get_resp() retries non-200s for ~150s, so a keep-alive shorter than that can
 # expire mid-retry and lose the whole scroll.
