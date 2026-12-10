@@ -86,8 +86,8 @@ from COMMON_UTILS.custom_date_utils import get_custom_dates_of_reports
 from COMMON_UTILS.common_utils import get_resp, es_index_url
 
 # ── CONFIG ────────────────────────────────────────────────────────────────────
-ES_STOCK_INDEX      = es_index_url("si-stock-index-v1")
-ES_STOCK_UPD_INDEX  = es_index_url("si-stock-index-updated-v1")
+ES_STOCK_INDEX      = es_index_url("stock-index-v1")   # removed si
+ES_STOCK_UPD_INDEX  = es_index_url("stock-index-updated-v1")    #removed si
 
 AGG_PAGE_SIZE       = 1000           # composite buckets per request
 
