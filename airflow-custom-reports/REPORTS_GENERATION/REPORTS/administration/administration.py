@@ -76,7 +76,7 @@ except Exception:
     pass
 
 # === CONSTANTS ===
-ES_TASK_INDEX = es_index_url("si-project-task-index-v1")
+ES_TASK_INDEX = es_index_url("project-task-index-v1")
 ES_SCROLL_API = es_scroll_url()
 
 # get_resp() retries non-200s for ~150s, so a keep-alive shorter than that can
