@@ -1,35 +1,35 @@
 """
-STOCK REPORT -- central, common to every state.
+STOCK REPORT BY PRODUCT -- central, common to every state.
 
-One row per Health Facility, 17 quantity columns covering the four movement legs:
+One sheet per Product. Each sheet has one row per Health Facility, 16 quantity columns
+covering the four movement legs:
     State -> HF, HF -> State (returns), HF -> Staff, Staff -> HF (returns)
+plus Country / State / LGA / Ward columns (rows sorted by those, then Health Facility).
 
-Ported from zamfara-custom-reports/REPORTS_SCRIPTS/aggregation_report/zamfara_stock_report.py
-(the newest of the three per-state revisions -- 7 of 10 states already ran this exact
-logic; oyo/kebbi and plateau were on older revisions missing the explicit column order
-and the IN_TRANSIT columns respectively).
+Ported from the standalone Sokoto per-product script. Differences, and why:
+  * tenant/campaign come from COMMON_UTILS.tenant -- no hardcoded state prefix, ES host,
+    campaign number or "SOKOTO" output file name.
+  * NO hardcoded cycleIndex clause. COMMON_UTILS.get_resp injects the UI's cycle selection,
+    but ONLY when the query carries no cycle clause of its own.
+  * the Product > Health Facility nested terms aggregations (sizes 1000 / 2000, silently
+    truncating) are replaced by a COMPOSITE aggregation over (product, facility) with
+    after-key paging, so no facility or product is ever dropped.
+  * a Data.@timestamp range is applied (wide-open in cycle mode, a real bound in
+    Custom-date-range mode), same field and source as the other reports.
+  * boundary columns: boundaryHierarchy is the location of the RECORDING facility, not the
+    transacting one. So per facility the value is taken from the HF -> Staff leg first
+    (recorded BY the HF), then Staff -> HF, then State -> HF -- instead of whichever source
+    happened to come first. Facilities with blank or conflicting boundaries are logged.
+  * the three queries merge on (Product, Health Facility) in one pass.
+  * output is written with xlsxwriter (one sheet per product, header row frozen and filtered)
+    instead of openpyxl, and each sheet is checked against Excel's row limit.
 
-Differences from the per-state script, and why:
-  * tenant/campaign come from COMMON_UTILS.tenant -- no hardcoded prefix or CMP number.
-  * NO hardcoded cycleIndex clause. COMMON_UTILS.get_resp injects the UI's cycle
-    selection, but ONLY when the query carries no cycle clause of its own; leaving the
-    static {"term": {...cycleIndex...}} in place would have silently pinned every run to
-    one cycle whatever the user ticked.
-  * the Health Facility terms aggregation (size 2000) is replaced by a COMPOSITE
-    aggregation with after-key paging. Six of ten states have more than 2,000 distinct
-    transacting facilities (bauchi 10,195), so the fixed size silently truncated.
-  * output goes through COMMON_UTILS.save_excel (xlsxwriter constant_memory, automatic
-    >1M part files, no CSV fallback) instead of df.to_excel.
-  * a Data.@timestamp range is applied, same field and source as the other three reports.
-    In cycle mode report_ui writes a wide-open 2000..2099 window so this is a no-op and the
-    cycle does the scoping; in Custom-date-range mode it bounds the report.
-
-NOT changed (deliberately): the three facility filters and the 17 column mappings are
-byte-for-byte the zamfara logic, so this reproduces existing per-state output exactly.
-Stock documents with facilityType "Central Facility" remain excluded, as they are today.
+NOT changed (deliberately): the three facility filters and the 16 column mappings are the
+same as the central stock report, so quantities per product add up to its totals.
 """
 
 import os
+import re
 import sys
 import warnings
 
@@ -43,7 +43,7 @@ file_path = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__fi
 sys.path.append(file_path)
 warnings.filterwarnings("ignore", message="Unverified HTTPS request is being made.*")
 
-from COMMON_UTILS.common_utils import get_resp, save_excel
+from COMMON_UTILS.common_utils import get_resp
 from COMMON_UTILS.custom_date_utils import get_custom_dates_of_reports
 from COMMON_UTILS.tenant import PREFIX, CAMPAIGN, es_index
 
@@ -52,11 +52,10 @@ from COMMON_UTILS.tenant import PREFIX, CAMPAIGN, es_index
 
 # --- campaign / cycle ---
 CAMPAIGN_NUMBER = CAMPAIGN
-# Cycle scoping is applied by COMMON_UTILS.get_resp from the UI selection. This is read
-# only to echo what was chosen.
+# Cycle scoping is applied by COMMON_UTILS.get_resp from the UI selection. Read only to echo.
 SELECTED_CYCLES = [c for c in os.environ.get("CYCLES", "").split(",") if c]
 
-# --- reporting window (same source and field as Child Treated / ORS / RI) ---
+# --- reporting window ---
 lteTime, gteTime, start_date_str, end_date_str = get_custom_dates_of_reports()
 
 # --- ES index (host defined once, in COMMON_UTILS.tenant) ---
@@ -65,8 +64,9 @@ ES_STOCK_INDEX = es_index("stock")
 # --- aggregation paging ---
 AGG_PAGE_SIZE = 1000          # composite buckets per request
 SUB_AGG_SIZE = 20             # stockEntryType / status cardinality is 2 and 3; 20 is slack
+BOUNDARY_SUB_AGG_SIZE = 5     # a facility should sit in exactly one place; >1 is logged
 
-# --- facility filters (unchanged from the per-state script) ---
+# --- facility filters ---
 FACILITY_STATE = ["State Facility", "WAREHOUSE"]
 FACILITY_STAFF = ["STAFF"]
 FACILITY_HF = ["Health Facility", "WAREHOUSE"]
@@ -74,10 +74,22 @@ FACILITY_HF = ["Health Facility", "WAREHOUSE"]
 # --- grouping fields ---
 GROUP_TRANSACTING = "Data.transactingFacilityName.keyword"
 GROUP_FACILITY = "Data.facilityName.keyword"
+GROUP_PRODUCT = "Data.productName.keyword"
+
+# --- boundary fields on the stock documents ---
+BOUNDARY_FIELDS = {
+    "Country": "Data.boundaryHierarchy.country.keyword",
+    "State": "Data.boundaryHierarchy.state.keyword",
+    "LGA": "Data.boundaryHierarchy.lga.keyword",
+    "Ward": "Data.boundaryHierarchy.ward.keyword",
+}
+BOUNDARY_COLS = list(BOUNDARY_FIELDS)
 
 # --- output ---
-OUTPUT_DIR = os.path.join(file_path, "FINAL_REPORTS", "STOCK")
-OUTPUT_XLSX = "STOCK_REPORT.xlsx"
+OUTPUT_DIR = os.environ.get("REPORT_OUT_DIR") or os.path.join(file_path, "FINAL_REPORTS", "STOCK")
+OUTPUT_XLSX = "STOCK_REPORT_BY_PRODUCT.xlsx"
+MAX_SHEET_NAME_LEN = 31
+MAX_EXCEL_ROWS = 1_048_575
 # ==================================================
 
 
@@ -116,9 +128,7 @@ HF_TO_STAFF_MAP = {
     ("RETURNED", "IN_TRANSIT"): "Returned Stock In-Transit from HF to State",
 }
 
-FINAL_COLS = [
-    "Health Facility",
-
+VALUE_COLS = [
     # --- State -> HF ---
     "Stock Sent by State to HF",
     "Stock Received by HF from State",
@@ -144,14 +154,39 @@ FINAL_COLS = [
     "Returned Stock In-Transit to HF",
 ]
 
+FINAL_COLS = BOUNDARY_COLS + ["Health Facility"] + VALUE_COLS
+
+# Boundary precedence when a facility appears in several legs (first non-blank wins)
+LEG_PRECEDENCE = ["hf", "staff", "state"]
+
 
 # ================= FETCH =================
 
 def _build_query(facility_types, group_field, after=None):
-    """Composite aggregation over facilities.
+    """Composite aggregation over (product, facility).
 
     NOTE: no cycleIndex clause here on purpose -- get_resp appends the UI selection.
     """
+    sub_aggs = {
+        name: {"terms": {"field": field, "size": BOUNDARY_SUB_AGG_SIZE}}
+        for name, field in BOUNDARY_FIELDS.items()
+    }
+    sub_aggs["entry_type"] = {
+        "terms": {
+            "field": "Data.additionalDetails.stockEntryType.keyword",
+            "size": SUB_AGG_SIZE,
+        },
+        "aggs": {
+            "status": {
+                "terms": {
+                    "field": "Data.additionalDetails.status.keyword",
+                    "size": SUB_AGG_SIZE,
+                },
+                "aggs": {"total_quantity": {"sum": {"field": "Data.physicalCount"}}},
+            }
+        },
+    }
+
     query = {
         "size": 0,
         "query": {
@@ -167,27 +202,12 @@ def _build_query(facility_types, group_field, after=None):
             "facilities": {
                 "composite": {
                     "size": AGG_PAGE_SIZE,
-                    "sources": [{"hf": {"terms": {"field": group_field}}}],
+                    "sources": [
+                        {"product": {"terms": {"field": GROUP_PRODUCT, "missing_bucket": True}}},
+                        {"hf": {"terms": {"field": group_field}}},
+                    ],
                 },
-                "aggs": {
-                    "entry_type": {
-                        "terms": {
-                            "field": "Data.additionalDetails.stockEntryType.keyword",
-                            "size": SUB_AGG_SIZE,
-                        },
-                        "aggs": {
-                            "status": {
-                                "terms": {
-                                    "field": "Data.additionalDetails.status.keyword",
-                                    "size": SUB_AGG_SIZE,
-                                },
-                                "aggs": {
-                                    "total_quantity": {"sum": {"field": "Data.physicalCount"}}
-                                },
-                            }
-                        },
-                    }
-                },
+                "aggs": sub_aggs,
             }
         },
     }
@@ -196,25 +216,29 @@ def _build_query(facility_types, group_field, after=None):
     return query
 
 
-def fetch_facility_buckets(facility_types, group_field, desc):
+def fetch_buckets(facility_types, group_field, desc):
     """Page a composite aggregation to completion. Returns every bucket."""
     buckets = []
     after = None
     pages = 0
     truncated = 0
 
-    with tqdm(desc=f"  Fetching {desc}", unit="hf") as pbar:
+    with tqdm(desc=f"  Fetching {desc}", unit="bkt") as pbar:
         while True:
             body = _build_query(facility_types, group_field, after)
-            payload = get_resp(ES_STOCK_INDEX, body, es=True).json()
+            resp = get_resp(ES_STOCK_INDEX, body, es=True)
+            if resp is None:
+                raise RuntimeError(f"{desc}: no 200 response from Elasticsearch after retries")
+            payload = resp.json()
+            if "error" in payload:
+                raise RuntimeError(f"{desc}: Elasticsearch error: {str(payload['error'])[:500]}")
+
             agg = payload.get("aggregations", {}).get("facilities", {})
             page = agg.get("buckets", [])
             if not page:
                 break
 
-            # Guard: the nested terms aggs must never drop a value. Cardinality is 2
-            # (ISSUED/RETURNED) and 3 (ACCEPTED/REJECTED/IN_TRANSIT), so a non-zero
-            # sum_other_doc_count would mean an unexpected new value appeared.
+            # Guard: the entryType/status terms aggs must never drop a value.
             for b in page:
                 et = b.get("entry_type", {})
                 truncated += et.get("sum_other_doc_count", 0) or 0
@@ -230,22 +254,35 @@ def fetch_facility_buckets(facility_types, group_field, desc):
                 break
 
     if truncated:
-        log(f"{desc}: {truncated:,} documents fell outside the entryType/status "
-            f"aggregation buckets -- an unexpected value has appeared in the data. "
+        log(f"{desc}: {truncated:,} documents fell outside the entryType/status aggregation "
+            f"buckets -- an unexpected value has appeared in the data. "
             f"Raise SUB_AGG_SIZE and investigate.", "WARN")
 
-    log(f"{desc}: {len(buckets):,} facilities over {pages} page(s)")
+    log(f"{desc}: {len(buckets):,} product x facility buckets over {pages} page(s)")
     return buckets
 
 
-def parse_stock_buckets(buckets, column_map, desc):
-    """Walk facility > entry type > status buckets into one row per facility."""
+def parse_stock_buckets(buckets, column_map, leg, desc):
+    """Walk (product, facility) > entry type > status buckets into one row each.
+    Boundary values are the bucket's most frequent value per field ('' if none), stored
+    under per-leg column names so the three legs can be merged and coalesced."""
     rows = []
-    for bucket in tqdm(buckets, desc=f"  Parsing {desc}", unit="hf"):
-        key = bucket.get("key")
-        hf_name = key.get("hf", "") if isinstance(key, dict) else (key or "")
+    multi = {name: 0 for name in BOUNDARY_COLS}
 
-        row = {"Health Facility": hf_name}
+    for bucket in tqdm(buckets, desc=f"  Parsing {desc}", unit="bkt"):
+        key = bucket.get("key", {})
+        product = key.get("product")
+        row = {
+            "Product": "Unknown" if product in (None, "") else product,
+            "Health Facility": key.get("hf", ""),
+        }
+
+        for name in BOUNDARY_COLS:
+            vals = (bucket.get(name, {}) or {}).get("buckets", [])
+            if len(vals) > 1:
+                multi[name] += 1
+            row[f"{name}__{leg}"] = vals[0].get("key", "") if vals else ""
+
         for col_name in column_map.values():
             row[col_name] = 0
 
@@ -268,18 +305,63 @@ def parse_stock_buckets(buckets, column_map, desc):
 
         rows.append(row)
 
+    for name, n in multi.items():
+        if n:
+            log(f"{desc}: {n:,} buckets recorded under more than one {name} "
+                f"(most frequent kept)", "WARN")
     return rows
 
 
-def _frame(rows, column_map):
+def _frame(rows, column_map, leg):
     """DataFrame from parsed rows, with the mapped columns guaranteed present."""
+    boundary_leg_cols = [f"{name}__{leg}" for name in BOUNDARY_COLS]
     df = pd.DataFrame(rows)
     if df.empty:
-        df = pd.DataFrame(columns=["Health Facility"] + list(column_map.values()))
+        df = pd.DataFrame(columns=["Product", "Health Facility"] + boundary_leg_cols
+                          + list(column_map.values()))
     for col in column_map.values():
         if col not in df.columns:
             df[col] = 0
     return df
+
+
+# ================= OUTPUT =================
+
+def make_sheet_name(name, used_names):
+    """Excel sheet names: max 31 chars, no : \\ / ? * [ ], unique (case-insensitive)."""
+    clean = re.sub(r'[:\\/?*\[\]]', "-", str(name)).strip() or "Unnamed Product"
+    base = clean[:MAX_SHEET_NAME_LEN]
+    candidate, n = base, 1
+    while candidate.lower() in used_names:
+        suffix = f"_{n}"
+        candidate = base[:MAX_SHEET_NAME_LEN - len(suffix)] + suffix
+        n += 1
+    used_names.add(candidate.lower())
+    return candidate
+
+
+def write_workbook(df, out_path):
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    used = set()
+    counts = {}
+
+    with pd.ExcelWriter(out_path, engine="xlsxwriter") as writer:
+        if df.empty:
+            pd.DataFrame(columns=FINAL_COLS).to_excel(writer, sheet_name="No Data", index=False)
+            return counts
+
+        for product in tqdm(sorted(df["Product"].unique()), desc="  Writing Excel sheets", unit="product"):
+            pdf = df.loc[df["Product"] == product, FINAL_COLS].reset_index(drop=True)
+            if len(pdf) > MAX_EXCEL_ROWS:
+                log(f"{product}: {len(pdf):,} rows exceeds Excel's limit; sheet truncated.", "WARN")
+                pdf = pdf.head(MAX_EXCEL_ROWS)
+            sheet = make_sheet_name(product, used)
+            pdf.to_excel(writer, sheet_name=sheet, index=False)
+            ws = writer.sheets[sheet]
+            ws.freeze_panes(1, 0)
+            ws.autofilter(0, 0, len(pdf), len(FINAL_COLS) - 1)
+            counts[product] = len(pdf)
+    return counts
 
 
 # ================= MAIN =================
@@ -291,54 +373,73 @@ def main():
           f"{','.join(SELECTED_CYCLES) if SELECTED_CYCLES else '(none selected - date window applies)'}")
     print(f"Reports start date: {start_date_str}")
     print(f"Reports end date  : {end_date_str}")
-    print(f"\n===== Generating report : STOCK\n")
+    print(f"\n===== Generating report : STOCK BY PRODUCT\n")
 
     log("[Step 1/5] Fetching State Facility -> HF (ISSUED) ...")
-    state_buckets = fetch_facility_buckets(
-        FACILITY_STATE, GROUP_TRANSACTING, "State Facility (ISSUED)")
+    state_buckets = fetch_buckets(FACILITY_STATE, GROUP_TRANSACTING, "State Facility (ISSUED)")
 
     log("[Step 2/5] Fetching Staff -> HF (RETURNED) ...")
-    staff_buckets = fetch_facility_buckets(
-        FACILITY_STAFF, GROUP_TRANSACTING, "STAFF (RETURNED)")
+    staff_buckets = fetch_buckets(FACILITY_STAFF, GROUP_TRANSACTING, "STAFF (RETURNED)")
 
     log("[Step 3/5] Fetching HF -> Staff movements ...")
-    hf_buckets = fetch_facility_buckets(
-        FACILITY_HF, GROUP_FACILITY, "HF -> Staff")
+    hf_buckets = fetch_buckets(FACILITY_HF, GROUP_FACILITY, "HF -> Staff")
 
     log("[Step 4/5] Parsing and merging ...")
-    state_df = _frame(parse_stock_buckets(state_buckets, STATE_FACILITY_MAP,
-                                          "State Facility (ISSUED)"), STATE_FACILITY_MAP)
-    staff_df = _frame(parse_stock_buckets(staff_buckets, STAFF_FACILITY_MAP,
-                                          "STAFF (RETURNED)"), STAFF_FACILITY_MAP)
-    hf_df = _frame(parse_stock_buckets(hf_buckets, HF_TO_STAFF_MAP,
-                                       "HF -> Staff"), HF_TO_STAFF_MAP)
+    state_df = _frame(parse_stock_buckets(state_buckets, STATE_FACILITY_MAP, "state",
+                                          "State Facility (ISSUED)"), STATE_FACILITY_MAP, "state")
+    staff_df = _frame(parse_stock_buckets(staff_buckets, STAFF_FACILITY_MAP, "staff",
+                                          "STAFF (RETURNED)"), STAFF_FACILITY_MAP, "staff")
+    hf_df = _frame(parse_stock_buckets(hf_buckets, HF_TO_STAFF_MAP, "hf",
+                                       "HF -> Staff"), HF_TO_STAFF_MAP, "hf")
 
-    merged_df = state_df.merge(staff_df, on="Health Facility", how="outer") \
-                        .merge(hf_df, on="Health Facility", how="outer")
+    keys = ["Product", "Health Facility"]
+    merged_df = state_df.merge(staff_df, on=keys, how="outer").merge(hf_df, on=keys, how="outer")
 
-    value_cols = (list(STATE_FACILITY_MAP.values())
-                  + list(STAFF_FACILITY_MAP.values())
-                  + list(HF_TO_STAFF_MAP.values()))
-    for col in value_cols:
+    # --- boundary: first non-blank in LEG_PRECEDENCE order, per boundary column ---
+    for name in BOUNDARY_COLS:
+        part_cols = [f"{name}__{leg}" for leg in LEG_PRECEDENCE]
+        for c in part_cols:
+            if c not in merged_df.columns:
+                merged_df[c] = ""
+        parts = merged_df[part_cols].replace("", pd.NA)
+        merged_df[name] = parts.bfill(axis=1).iloc[:, 0].fillna("")
+
+        conflicts = parts.apply(lambda r: r.dropna().nunique() > 1, axis=1)
+        if conflicts.any():
+            sample = merged_df.loc[conflicts, ["Product", "Health Facility"] + part_cols].head(10)
+            log(f"{int(conflicts.sum()):,} rows have different {name} values across legs "
+                f"(kept in order {LEG_PRECEDENCE}): {sample.to_dict('records')}", "WARN")
+
+    no_lga = merged_df.loc[merged_df["LGA"] == "", "Health Facility"].unique().tolist()
+    if no_lga:
+        log(f"{len(no_lga):,} facilities have NO LGA on their stock documents "
+            f"(left blank): {sorted(no_lga)[:50]}", "WARN")
+
+    for col in VALUE_COLS:
         if col not in merged_df.columns:
             merged_df[col] = 0
-    merged_df[value_cols] = merged_df[value_cols].fillna(0).astype("int64")
+    merged_df[VALUE_COLS] = merged_df[VALUE_COLS].fillna(0).astype("int64")
 
-    merged_df = merged_df[FINAL_COLS].sort_values(by="Health Facility").reset_index(drop=True)
-
-    if merged_df.empty:
+    if not merged_df.empty:
+        merged_df["Product"] = merged_df["Product"].fillna("Unknown")
+        merged_df = merged_df.sort_values(by=["Product"] + BOUNDARY_COLS + ["Health Facility"]) \
+                             .reset_index(drop=True)
+    else:
         log("No stock records matched. Writing an empty workbook (headers only) so the "
             "result is visible rather than silently absent.", "WARN")
+        merged_df = pd.DataFrame(columns=["Product"] + FINAL_COLS)
 
-    log(f"[Step 5/5] Writing {len(merged_df):,} facility rows ...")
+    log(f"[Step 5/5] Writing {merged_df['Product'].nunique():,} product sheet(s) ...")
     out_path = os.path.join(OUTPUT_DIR, OUTPUT_XLSX)
-    written = save_excel(merged_df, out_path)
+    counts = write_workbook(merged_df, out_path)
 
     log("=" * 60)
-    log("STOCK REPORT GENERATION COMPLETED")
-    log(f"Output File   : {written}")
-    log(f"Total HF Rows : {len(merged_df):,}")
-    for col in FINAL_COLS[1:]:
+    log("STOCK REPORT BY PRODUCT GENERATION COMPLETED")
+    log(f"Output File    : {out_path}")
+    log(f"Total Products : {len(counts):,}")
+    for product, n in counts.items():
+        log(f"  - {product:<40} | HF rows: {n:,}")
+    for col in VALUE_COLS:
         log(f"{col:<45}: {merged_df[col].sum():,.0f}")
 
 

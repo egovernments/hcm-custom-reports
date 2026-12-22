@@ -43,6 +43,18 @@ def _lap(msg):
 #     sync time on this index, not the actual referral/evaluation date, so it
 #     did not reliably isolate a single cycle. Diagnostics are printed at
 #     runtime to confirm the cycle filter is actually narrowing results.
+#   - Administration Status "VISITED" is renamed to "REDOSE" in the exported
+#     Excel / printed summaries (this report only). The rename happens AFTER
+#     duplicate/unique Record Type detection so that detection -- which keys
+#     off the raw ES value "VISITED" -- is unaffected.
+#   - FIXED: when the report crosses the 1,000,000-row xlsx split threshold,
+#     the output is now sorted by ["Cycle Index", "Individual ID"] (instead
+#     of just "Cycle Index") and save_excel is called with
+#     group_col="Individual ID". This guarantees that a row and its
+#     duplicate (same Individual ID / referral code, tagged via
+#     "Record Type") always land in the SAME part file, instead of being
+#     split across CHILDREN_TREATED_part1.xlsx / _part2.xlsx where a
+#     "duplicate" row could appear with no visible pair.
 # ============================================================================
 
 # ===================== CONFIG =====================
@@ -806,23 +818,62 @@ with tqdm(range(len(ind_id_vs_info)), desc="  Processing record types", unit=" r
 print(f"  Record types determined.\n")
 _lap('[3.6] record types')
 
+# === RENAME "VISITED" -> "REDOSE" FOR DISPLAY (THIS REPORT ONLY) ===
+# Administration Status "VISITED" means a redose dose was administered, so
+# for CHILDREN_TREATED specifically we surface it in the export as "REDOSE".
+# This MUST run after Record Type detection above (and after the HF Referral
+# / Project Task fetch), because both of those key off the raw ES value
+# "VISITED" -- renaming any earlier would make duplicate matching silently
+# fail (it would look up counts under "REDOSE" and find nothing). From this
+# point on, every "Administration Status" == "VISITED" record simply becomes
+# "REDOSE" for the Excel output and all printed summaries below.
+print(f"[Step 3.7/4] Renaming Administration Status 'VISITED' -> 'REDOSE' for display...")
+visited_renamed = 0
+for record in ind_id_vs_info:
+    if record.get("Administration Status") == "VISITED":
+        record["Administration Status"] = "REDOSE"
+        visited_renamed += 1
+print(f"  Renamed {visited_renamed} record(s) from VISITED to REDOSE.\n")
+_lap('[3.7] visited->redose rename')
+
 # === EXPORT TO EXCEL ===
 print(f"[Step 4/4] Writing CHILDREN_TREATED.xlsx...")
 
 df = pd.DataFrame(ind_id_vs_info)
-df.sort_values(by="Cycle Index", inplace=True)
 
-output_dir = os.path.join(file_path, "FINAL_REPORTS", "CHILDREN_TREATED")
+# Sort by Cycle Index, then Individual ID. The Individual ID sort is the
+# important part for large reports: it makes every occurrence of a given
+# Individual ID / referral code CONTIGUOUS in the dataframe. save_excel's
+# split (triggered above 1,000,000 rows) is now Individual-ID-aware -- it
+# will not cut a file in the middle of an ID's records -- but it can only do
+# that correctly if same-ID rows are next to each other, which this sort
+# guarantees.
+df.sort_values(by=["Cycle Index", "Individual ID"], inplace=True)
+
+output_dir = os.environ.get("REPORT_OUT_DIR") or os.path.join(file_path, "FINAL_REPORTS", "CHILDREN_TREATED")
 os.makedirs(output_dir, exist_ok=True)
 
 file_path_out = os.path.join(output_dir, "CHILDREN_TREATED.xlsx")
 
 print(f"  Writing {len(df)} rows ...")
 
-save_excel(df, file_path_out)
+# group_col="Individual ID": if this report crosses the 1,000,000-row split
+# threshold, a row and its duplicate (same Individual ID, flagged via
+# "Record Type") are guaranteed to end up in the SAME part file instead of
+# being separated across CHILDREN_TREATED_part1.xlsx / _part2.xlsx.
+written_output = save_excel(df, file_path_out, group_col="Individual ID")
 _lap('[4] xlsx write')
 
-print(f"\n  Output : {file_path_out}")
+# save_excel returns a single path string when the report fit in one file,
+# or a list of paths when it had to split -- handle both so this print
+# always reflects what's actually on disk.
+if isinstance(written_output, list):
+    print(f"\n  Output : split into {len(written_output)} files "
+          f"(duplicate Individual IDs kept together within each file)")
+    for f in written_output:
+        print(f"    - {f}")
+else:
+    print(f"\n  Output : {written_output}")
 print(f"  Rows   : {len(df)}")
 
 # === VERIFICATION: All records including duplicates are exported ===
@@ -1001,7 +1052,10 @@ print("\n" + "="*80)
 print(f"Total Rows Exported : {len(df)}")
 print(f"Unique Individuals/Referrals : {len(ind_id_to_indices)}")
 print(f"Avg Records/Individual : {len(df)/len(ind_id_to_indices):.2f}")
-print(f"Output File : {file_path_out}")
+if isinstance(written_output, list):
+    print(f"Output Files : {', '.join(written_output)}")
+else:
+    print(f"Output File : {written_output}")
 
 # === DEBUG SUMMARY: Track records by source ===
 print("\n" + "-"*80)

@@ -1,16 +1,32 @@
 import json
+import os
 from datetime import datetime
 
 
 def get_custom_dates_of_reports():
-    # Customize the path name of the file
-    reports_date_config_file = open("reports_date_config.json")
-    reports_date_config = json.load(reports_date_config_file)
+    """Reporting window for this run.
 
-    start_date_str = reports_date_config['start_date']
-    end_date_str = reports_date_config['end_date']
-    date_format = '%Y-%m-%d %H:%M:%S%z'
+    The window is taken from the environment first (REPORT_START_DATE /
+    REPORT_END_DATE), which the UI sets per run. Two runs can therefore use two
+    different windows at the same time. The on-disk reports_date_config.json is
+    only a fallback for running a script by hand; it is shared, so relying on it
+    while another run is in flight would silently apply the wrong window.
 
+    Returns (lteTime, gteTime, start_date_str, end_date_str) - note lte first.
+    """
+    start_date_str = os.environ.get("REPORT_START_DATE")
+    end_date_str = os.environ.get("REPORT_END_DATE")
+
+    if not (start_date_str and end_date_str):
+        engine = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        # resolve from __file__, not the working directory: a bare relative open()
+        # only worked because the UI happened to chdir into _engine first
+        with open(os.path.join(engine, "reports_date_config.json")) as fh:
+            cfg = json.load(fh)
+        start_date_str = cfg["start_date"]
+        end_date_str = cfg["end_date"]
+
+    date_format = "%Y-%m-%d %H:%M:%S%z"
     start_date = datetime.strptime(start_date_str, date_format)
     end_date = datetime.strptime(end_date_str, date_format)
     gte_time = start_date.timestamp() * 1000

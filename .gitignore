@@ -12,6 +12,7 @@ _engine/FINAL_REPORTS/
 
 # --- runtime state rewritten on every run ------------------------------------
 _engine/ui_state.json
+_engine/ui_state_*.json
 _engine/reports_date_config.json
 
 # --- python / jupyter noise --------------------------------------------------

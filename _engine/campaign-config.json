@@ -2,7 +2,8 @@
   "campaign_type": "SMC",
   "common_reports": [
     "Child Treated Report",
-    "Stock Report"
+    "Stock Report",
+      "Cohorot Report"
   ],
   "states": {
     "oyo": {
@@ -67,6 +68,11 @@
       "name": "Zamfara",
       "tenant_id": "zf",
       "campaign_number": "CMP-2026-07-21-000446"
+    },
+    "chad": {
+      "name": "chad",
+      "tenant_id": "ch",
+      "campaign_number": "CMP-2026-06-27-000416"
     }
   }
 }

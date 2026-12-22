@@ -58,7 +58,7 @@ ES_BASE  = "https://elasticsearch-data.es-cluster-v8:9200"
 IDX_TASK = f"{ES_BASE}/{PREFIX}-project-task-index-v1/_search"
 IDX_REF  = f"{ES_BASE}/{PREFIX}-hf-referral-index-v1/_search"
 # --- output / paging ---
-OUTPUT_DIR  = os.path.join(file_path, "FINAL_REPORTS", "RI_REPORT")
+OUTPUT_DIR  = os.environ.get("REPORT_OUT_DIR") or os.path.join(file_path, "FINAL_REPORTS", "RI_REPORT")
 OUTPUT_XLSX = "RI_Report.xlsx"
 PAGE_SIZE   = 5000
 # ==================================================

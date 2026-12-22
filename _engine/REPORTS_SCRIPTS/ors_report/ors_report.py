@@ -34,6 +34,15 @@ from COMMON_UTILS.tenant import PREFIX, CAMPAIGN
 #   - NEW: Replaced single "productName" column with three per-product columns:
 #         "SPAQ 1", "SPAQ 2", "ORS-Zinc" (Yes/No), computed PER INDIVIDUAL across
 #         all of their administration records (not per single row).
+#   - FIX (this version): ORS-Zinc <-> SPAQ merge no longer leaks a match onto
+#         later duplicate SPAQ rows sharing the same key. Previously, once a key
+#         was recorded in `ors_zinc_merged_keys`, EVERY subsequent duplicate SPAQ
+#         row for that same (individual, username, cycle) was also stamped
+#         ORS-Zinc = "Yes", even though only one real ORS-Zinc document existed.
+#         This inflated the ORS-Zinc Yes-count above the true document count in
+#         Elasticsearch (e.g. 49,100 in report vs 49,006 real docs). Fixed by
+#         always initializing a newly created main row's ORS-Zinc flag to False,
+#         and only ever setting it True via the unclaimed-fallback-claim path.
 # ============================================================================
 
 # ===================== CONFIG =====================
@@ -171,7 +180,7 @@ lteTime, gteTime, start_date_str, end_date_str = get_custom_dates_of_reports()
 # Moved earlier (was previously only defined near the final Excel export step) so the
 # SPAQ 1/SPAQ 2 duplicate-analysis export (added below, right after the main fetch) can
 # write its file without waiting for the rest of the pipeline to run.
-output_dir = os.path.join(file_path, "FINAL_REPORTS", "ORSZ")
+output_dir = os.environ.get("REPORT_OUT_DIR") or os.path.join(file_path, "FINAL_REPORTS", "ORSZ")
 os.makedirs(output_dir, exist_ok=True)
 
 # Products we specifically watch for the duplicate-individual analysis (see Step 1d below)
@@ -264,14 +273,24 @@ def get_successful_administrations():
     # so we can fill in the product columns once the full scroll (all doses) is complete.
     project_task_record_indices = []
 
-    # === NEW: ORS-Zinc <-> SPAQ 1/SPAQ 2 row-merge tracking ===
+    # === ORS-Zinc <-> SPAQ 1/SPAQ 2 row-merge tracking ===
     # Key = (individualId, userName, cycleIndex). SPAQ 1/SPAQ 2 are "main" rows -- every
     # success event still creates its own row (including duplicates). ORS-Zinc instead
     # tries to MERGE onto whichever main row shares the same key, rather than creating a
     # separate row, UNLESS no main row exists for that key (yet or ever) -- see the merge
     # logic inline in the fetch loop below.
+    #
+    # IMPORTANT: `ors_zinc_merged_keys` records that a key's ONE real ORS-Zinc document has
+    # already been consumed by some row. It must NEVER be used to stamp ORS-Zinc = "Yes" on
+    # a *different*, later-created row for the same key (e.g. a duplicate SPAQ dose-1 event).
+    # Doing so previously caused the exported ORS-Zinc Yes-count to exceed the true number of
+    # ORS-Zinc documents in Elasticsearch, because one real document got copied onto every
+    # duplicate SPAQ row sharing that key. See the fix in the SPAQ branch below: a newly
+    # created main row always starts at ORS-Zinc = False and can only become "Yes" via the
+    # unclaimed-fallback-claim path (a real ORS-Zinc doc that arrived before any main row
+    # existed for that key, and has not yet been claimed by anything else).
     main_row_index_by_key = {}        # (indv_id, username, cycle) -> row index of current main row
-    ors_zinc_merged_keys = set()      # keys that have already consumed their one ORS-Zinc merge
+    ors_zinc_merged_keys = set()      # keys whose one real ORS-Zinc doc has already been consumed
     ors_zinc_fallback_doc_by_key = {}  # key -> first ORS-Zinc doc seen with no main row yet
 
     # === PRE-FLIGHT COUNT (answers "how many records will this generate?") ===
@@ -490,16 +509,25 @@ def get_successful_administrations():
 
                     if normalized_product in ("SPAQ 1", "SPAQ 2"):
                         # MAIN product row: always creates its own row, even for duplicates.
-                        # If ORS-Zinc already merged (or is waiting as a fallback) for this
-                        # exact (individual, username, cycle) key, attach it to THIS row --
-                        # otherwise this row starts with ORS-Zinc = No and may get merged
-                        # into later, when/if a matching ORS-Zinc doc arrives.
-                        orszinc_already_matched = merge_key in ors_zinc_merged_keys
+                        #
+                        # FIX: a newly created main row must ALWAYS start at ORS-Zinc = False.
+                        # The previous version stamped it "Yes" whenever `merge_key` was
+                        # already present in `ors_zinc_merged_keys` -- but that set only means
+                        # "this key's one real ORS-Zinc doc has been consumed by SOME row", not
+                        # "by this row". A later duplicate SPAQ dose-1 event for the same key
+                        # would incorrectly inherit that same match, making one real ORS-Zinc
+                        # document appear as "Yes" on multiple rows and inflating the exported
+                        # ORS-Zinc Yes-count above the true document count in Elasticsearch.
+                        #
+                        # The only legitimate way a newly created row gets ORS-Zinc = "Yes" is
+                        # by claiming a genuinely UNCLAIMED fallback doc immediately below --
+                        # i.e. a real ORS-Zinc document that arrived before any main row existed
+                        # for this key, and hasn't already been claimed by an earlier row.
                         row = build_row(
                             administration_status,
                             spaq1_flag=(normalized_product == "SPAQ 1"),
                             spaq2_flag=(normalized_product == "SPAQ 2"),
-                            orszinc_flag=orszinc_already_matched,
+                            orszinc_flag=False,
                         )
                         row_idx = append_row(row)
                         # This becomes the CURRENT main row for this key -- if a later
@@ -508,7 +536,9 @@ def get_successful_administrations():
                         main_row_index_by_key[merge_key] = row_idx
 
                         # If an ORS-Zinc doc for this exact key arrived BEFORE any main row
-                        # existed, it was stashed as a fallback -- claim it now.
+                        # existed, AND it hasn't already been claimed by an earlier row,
+                        # claim it now. The `merge_key not in ors_zinc_merged_keys` check is
+                        # what prevents the same real document from being applied twice.
                         if merge_key in ors_zinc_fallback_doc_by_key and merge_key not in ors_zinc_merged_keys:
                             ind_id_vs_info[row_idx]["ORS-Zinc"] = "Yes"
                             ors_zinc_merged_keys.add(merge_key)
@@ -770,9 +800,9 @@ def get_hf_referral_data():
                     "Ward": boundary.get("ward", ""),
                     "Health Facility": boundary.get("healthFacility", ""),
                     "Username": doc.get("userName", ""),
-                    "Child Name": name_of_referral,              # ✅ From additionalFields
-                    "Age": age_in_months,                        # ✅ From additionalFields
-                    "Gender": gender,                            # ✅ From additionalFields
+                    "Child Name": name_of_referral,              # From additionalFields
+                    "Age": age_in_months,                        # From additionalFields
+                    "Gender": gender,                            # From additionalFields
                     "Household Head Name": "",                   # Will be filled from household index
                     "latitude": "",
                     "longitude": "",
@@ -828,11 +858,11 @@ def get_hf_referral_data():
     print(f"    - Total HF Referral records fetched: {total_fetched}")
     print(f"    - Unique referral codes: {unique_referral_codes}")
     print(f"    - Duplicate records with same referral code: {duplicate_records}")
-    print(f"    - ALL {total_fetched} records added to list ✓")
-    print(f"    - ALL {total_fetched} records WILL be exported to Excel ✓")
+    print(f"    - ALL {total_fetched} records added to list")
+    print(f"    - ALL {total_fetched} records WILL be exported to Excel")
 
     if duplicate_referral_codes:
-        print(f"\n  ⚠ DUPLICATE REFERRAL CODES ({len(duplicate_referral_codes)} codes, {duplicate_records} extra records):")
+        print(f"\n  DUPLICATE REFERRAL CODES ({len(duplicate_referral_codes)} codes, {duplicate_records} extra records):")
         for code, count in duplicate_referral_codes.items():
             print(f"    - {code}: appears {count} times (ALL {count} will be in Excel)")
 
@@ -1096,11 +1126,11 @@ print(f"\n  Output : {', '.join(os.path.basename(f) for f in files_written)}")
 print(f"  Rows   : {len(df):,}")
 
 # === VERIFICATION: All records including duplicates are exported ===
-print(f"\n✓ VERIFICATION: ALL RECORDS EXPORTED")
+print(f"\nVERIFICATION: ALL RECORDS EXPORTED")
 print(f"  Total records in memory     : {len(ind_id_vs_info):,}")
 print(f"  Total records in DataFrame  : {len(df):,}")
 print(f"  Total records written to Excel : {len(df):,}")
-print(f"  ✓ ALL DUPLICATE RECORDS ARE INCLUDED IN EXCEL\n")
+print(f"  ALL DUPLICATE RECORDS ARE INCLUDED IN EXCEL\n")
 
 # === DATA QUALITY SUMMARY ===
 def _blank(series):
@@ -1156,9 +1186,9 @@ if "Administration Status" in df.columns:
         duplicate_pct = 100*duplicate_count/total_count if total_count > 0 else 0
 
         print(f"\n  {status}")
-        print(f"    ├─ Total Records   : {total_count:>7}")
-        print(f"    ├─ Unique          : {unique_count:>7} ({unique_pct:>6.2f}%)")
-        print(f"    └─ Duplicate       : {duplicate_count:>7} ({duplicate_pct:>6.2f}%)")
+        print(f"    |- Total Records   : {total_count:>7}")
+        print(f"    |- Unique          : {unique_count:>7} ({unique_pct:>6.2f}%)")
+        print(f"    `- Duplicate       : {duplicate_count:>7} ({duplicate_pct:>6.2f}%)")
 
 # === CHILDREN REFERRED SUMMARY ===
 print("\n" + "="*80)
@@ -1176,7 +1206,7 @@ if "Children Referred" in df.columns:
     print("-" * 52)
     print(f"  {'GRAND TOTAL':<28} {grand_total:>10} {'100.00%':>9}")
 
-# === NEW: PRODUCT-WISE SUMMARY (SPAQ 1 / SPAQ 2 / ORS-Zinc) ===
+# === PRODUCT-WISE SUMMARY (SPAQ 1 / SPAQ 2 / ORS-Zinc) ===
 print("\n" + "="*80)
 print("PRODUCT-WISE SUMMARY (PER INDIVIDUAL)")
 print("="*80)
@@ -1209,7 +1239,7 @@ if all(col in df.columns for col in PRODUCT_COLUMNS):
         label = f"All 3 products" if n == 3 else (f"{n} product(s)" if n > 0 else "0 (none / HF referral only)")
         print(f"  {label:<23} {cnt:>12} {pct:>9.2f}%")
 
-# === CLIENT REFERENCE ID DUPLICATE CHECK (NEW) ===
+# === CLIENT REFERENCE ID DUPLICATE CHECK ===
 print("\n" + "="*80)
 print("CLIENT REFERENCE ID DUPLICATE CHECK")
 print("="*80)
@@ -1238,23 +1268,23 @@ if "Client Reference ID" in df.columns:
             print(f"  {str(client_ref):<38} {count:>10}")
         print("-" * 52)
     else:
-        print(f"\n✓ No duplicate Client Reference IDs found!")
+        print(f"\nNo duplicate Client Reference IDs found!")
 
     print(f"\nData Quality:")
     if blank_count > 0:
-        print(f"  ⚠ WARNING: {blank_count} records have blank/empty Client Reference IDs")
+        print(f"  WARNING: {blank_count} records have blank/empty Client Reference IDs")
     if total_duplicate_refs > 0:
-        print(f"  ⚠ WARNING: {total_duplicate_refs} unique Client Reference IDs appear multiple times")
+        print(f"  WARNING: {total_duplicate_refs} unique Client Reference IDs appear multiple times")
         print(f"    This may indicate:")
         print(f"    - Same client processed multiple times in different statuses")
         print(f"    - Data from different sources (Project Task vs HF Referral)")
         print(f"    - Potential data quality issues requiring review")
     else:
-        print(f"  ✓ All Client Reference IDs are unique")
+        print(f"  All Client Reference IDs are unique")
 
 print("\n" + "="*80)
 
-# === REFERRAL CODE DUPLICATE CHECK (NEW) ===
+# === REFERRAL CODE DUPLICATE CHECK (HF REFERRAL DATA) ===
 print("REFERRAL CODE DUPLICATE CHECK (HF REFERRAL DATA)")
 print("="*80)
 if "Children Referred" in df.columns:
@@ -1287,7 +1317,7 @@ if "Children Referred" in df.columns:
             for referral_code, count in hf_duplicates.items():
                 print(f"  {str(referral_code):<38} {count:>10}")
             print("-" * 52)
-            print(f"\n✓ ALL THESE DUPLICATE RECORDS ARE EXPORTED TO EXCEL")
+            print(f"\nALL THESE DUPLICATE RECORDS ARE EXPORTED TO EXCEL")
             print(f"  Each referral code appears on {len(hf_duplicates)} separate row(s)")
             print(f"  Marked with Record Type = 'duplicate'")
             print(f"\nPossible reasons:")
@@ -1295,7 +1325,7 @@ if "Children Referred" in df.columns:
             print(f"  - Data import includes both old and new versions")
             print(f"  - System processing error/duplicate entry")
         else:
-            print(f"\n✓ No duplicate referral codes in HF Referral data!")
+            print(f"\nNo duplicate referral codes in HF Referral data!")
             print(f"  All {total_unique_referral_codes:,} referral codes are unique.")
     else:
         print(f"\nNo HF Referral records found in dataset")
@@ -1324,18 +1354,18 @@ if "Children Referred" in df.columns:
     print(f"  Total HF records fetched from index: {len(hf_referral_ids):,}")
     print(f"  Unique referral codes              : {len(set(hf_referral_ids)):,}")
     print(f"  Records in final export            : {hf_referral_records:,}")
-    print(f"  ✓ ALL {len(hf_referral_ids):,} HF REFERRAL RECORDS ARE IN EXCEL (including duplicates)")
+    print(f"  ALL {len(hf_referral_ids):,} HF REFERRAL RECORDS ARE IN EXCEL (including duplicates)")
 
     if len(hf_referral_ids) > 0 and hf_referral_records > 0:
         difference = len(hf_referral_ids) - hf_referral_records
         if difference > 0:
-            print(f"\n  ⚠ Note: {difference:,} records with duplicate Individual IDs")
+            print(f"\n  Note: {difference:,} records with duplicate Individual IDs")
             print(f"    ({len(hf_referral_ids):,} total fetched vs {hf_referral_records:,} unique Individual IDs)")
             print(f"    But ALL {len(hf_referral_ids):,} records are still in Excel")
             print(f"    Marked with Record Type = 'duplicate'")
         elif difference < 0:
-            print(f"\n  ℹ More records in output than fetched (as expected)")
+            print(f"\n  More records in output than fetched (as expected)")
         else:
-            print(f"\n  ✓ All fetched records present in output")
+            print(f"\n  All fetched records present in output")
 
 print("\n" + "="*80 + "\n")

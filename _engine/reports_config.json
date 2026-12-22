@@ -8,6 +8,15 @@
       "CHILDREN_TREATED.xlsx"
     ]
   },
+    "Child Treated Report Chad": {
+    "input": "/REPORTS_SCRIPTS/children_treated/",
+    "scripts": [
+      "child_treatment_report_chad.py"
+    ],
+    "filename": [
+      "CHILDREN_TREATED.xlsx"
+    ]
+  },
   "RI Report": {
     "input": "/REPORTS_SCRIPTS/ri_report/",
     "scripts": [
@@ -45,5 +54,22 @@
       "STOCK_REPORT.xlsx"
     ],
     "cycle_index": "stock"
+  },
+ "Cohorot Report": {
+    "input": "/REPORTS_SCRIPTS/Cohorot_report/",
+    "scripts": [
+      "Cohorot_report.py"
+    ],
+    "filename": [
+      "COHORT_REPORT.xlsx.xlsx"
+    ],
+    "cycle_filter": {
+      "term": {
+        "Data.additionalDetails.flow.keyword.keyword": "smcDone"
+      }
+    },
+    "period_modes": ["all", "date"]
   }
+    
+    
 }

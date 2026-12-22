@@ -1,5 +1,14 @@
-"""Tenant-aware report launcher (single-state, per-state reports). START_HERE calls launch()."""
-import os, re, json, shutil, datetime, subprocess, time, threading, signal
+"""Tenant-aware report launcher (single-state, per-state reports). START_HERE calls launch().
+
+CHANGE vs previous version:
+  - Period options now depend on the ticked report(s). Each report may declare
+    "period_modes" in reports_config.json; default is ["cycle", "date"].
+        * normal reports : "By cycle" + "Custom date range"
+        * Cohort Report  : "All cycles (whole campaign)" + "Custom date range"  (no cycle option)
+    With several reports ticked only the modes common to all of them are offered.
+  - "All cycles (whole campaign)" sends CYCLES="" (no cycle filter) with a wide-open date window.
+"""
+import os, re, json, shutil, datetime, subprocess, time, threading, signal, fcntl
 import urllib.parse
 
 ENGINE     = os.path.dirname(os.path.abspath(__file__))
@@ -9,7 +18,16 @@ ROOT       = os.path.dirname(ENGINE)
 CFG        = os.path.join(ENGINE, "reports_config.json")     # master report catalog
 STATES_CFG = os.path.join(ENGINE, "campaign-config.json")    # common_reports + states(+extra_reports)
 DATECFG    = os.path.join(ENGINE, "reports_date_config.json")
-STATE_FILE = os.path.join(ENGINE, "ui_state.json")
+STATE_FILE = os.path.join(ENGINE, "ui_state.json")          # legacy/global fallback
+RUNS_DIR   = os.path.join(ENGINE, ".runs")                 # per-run staging, one dir per run
+SLOTS      = os.path.join(RUNS_DIR, ".slots.json")         # concurrency ledger (flock-guarded)
+# Memory-heavy reports: ~5 GB peak each. The pod limit is 16 GiB with no swap, so an
+# unbounded number of these is an OOM kill of the SHARED server, not just one run.
+HEAVY_REPORTS = ("Child Treated Report", "ORS/ORZ Report","Cohorot Report")
+MAX_HEAVY     = int(os.environ.get("SMC_MAX_HEAVY", "2"))
+_MODE_LABELS = {"cycle": "By cycle", "all": "All cycles (whole campaign)", "date": "Custom date range"}
+_MODE_ORDER = ["cycle", "all", "date"]
+_DEFAULT_MODES = ["cycle", "date"]      # used when a report declares no "period_modes"
 OUTDIR     = os.path.join(ROOT,   "FINAL_REPORTS")
 ENGINE_OUT = os.path.join(ENGINE, "FINAL_REPORTS")
 _STEP = re.compile(r"Step\s+(\d+(?:\.\d+)?)\s*(?:/|of)\s*(\d+)")
@@ -117,31 +135,88 @@ def _file_line(path):
             "<span style='color:#888'>(%.1f MB)</span>%s</div>" % (rel, mb, btn))
 
 
-def _purge_staging():
+def _state_file(sc):
+    """Per-state UI memory. A single shared file meant every state overwrote the others."""
+    return os.path.join(ENGINE, f"ui_state_{sc}.json") if sc else STATE_FILE
+
+
+def _slots_prune(d):
+    """Drop ledger entries whose process is gone (crash, kill, pod restart)."""
+    live = {}
+    for rid, ent in (d or {}).items():
+        try: os.kill(int(ent["pid"]), 0)
+        except Exception: continue
+        live[rid] = ent
+    return live
+
+
+def _slot_acquire(run_id, weight, state):
+    """Reserve a concurrency slot. Returns (ok, n_heavy_running)."""
+    os.makedirs(RUNS_DIR, exist_ok=True)
+    with open(SLOTS, "a+") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            fh.seek(0)
+            try: d = json.loads(fh.read() or "{}")
+            except Exception: d = {}
+            d = _slots_prune(d)
+            heavy = sum(1 for e in d.values() if e.get("weight") == "heavy")
+            if weight == "heavy" and heavy >= MAX_HEAVY:
+                return False, heavy
+            d[run_id] = {"pid": os.getpid(), "weight": weight, "state": state,
+                         "t": time.time()}
+            fh.seek(0); fh.truncate(); fh.write(json.dumps(d, indent=2))
+            return True, heavy
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
+def _slot_release(run_id):
+    try:
+        with open(SLOTS, "a+") as fh:
+            fcntl.flock(fh, fcntl.LOCK_EX)
+            try:
+                fh.seek(0)
+                try: d = json.loads(fh.read() or "{}")
+                except Exception: d = {}
+                d.pop(run_id, None)
+                fh.seek(0); fh.truncate(); fh.write(json.dumps(_slots_prune(d), indent=2))
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
+    except Exception:
+        pass
+
+
+def _purge_staging(run_dir):
     """Delete anything the interrupted script left in the engine staging dir.
     A killed xlsx write leaves a truncated workbook; collecting it would hand the
     program team a corrupt file that looks like a real deliverable."""
     removed = []
-    if os.path.isdir(ENGINE_OUT):
-        for dp, dn, fn in os.walk(ENGINE_OUT):
+    for base in (run_dir, ENGINE_OUT):        # ENGINE_OUT too: catches pre-existing strays
+        if not base or not os.path.isdir(base):
+            continue
+        for dp, dn, fn in os.walk(base):
             for f in fn:
                 p = os.path.join(dp, f)
                 try:
                     sz = os.path.getsize(p); os.remove(p)
-                    removed.append((os.path.relpath(p, ENGINE_OUT), sz))
+                    removed.append((os.path.relpath(p, base), sz))
                 except Exception:
                     pass
-        for dp, dn, fn in os.walk(ENGINE_OUT, topdown=False):
-            if os.path.isdir(dp) and dp != ENGINE_OUT and not os.listdir(dp):
+        for dp, dn, fn in os.walk(base, topdown=False):
+            if os.path.isdir(dp) and dp != base and not os.listdir(dp):
                 try: os.rmdir(dp)
                 except Exception: pass
     return removed
 
 
-def _collect_outputs(sc, rng, made):
+def _collect_outputs(sc, rng, made, run_dir):
+    """Collect ONLY this run's output. Previously this swept the whole shared staging
+    dir, so two concurrent runs stole each other's files and a stale file was credited
+    to whichever report finished next."""
     found = []
-    if os.path.isdir(ENGINE_OUT):
-        for dp, dn, fn in os.walk(ENGINE_OUT):
+    if os.path.isdir(run_dir):
+        for dp, dn, fn in os.walk(run_dir):
             for f in fn:
                 if f.endswith(".xlsx"):
                     src = os.path.join(dp, f)
@@ -149,14 +224,17 @@ def _collect_outputs(sc, rng, made):
                     nm, ext = os.path.splitext(f)
                     dest = os.path.join(dd, f"{nm}_{rng}{ext}")
                     shutil.move(src, dest); made.append(dest); found.append(dest)
-        for dp, dn, fn in os.walk(ENGINE_OUT, topdown=False):
-            if os.path.isdir(dp) and not os.listdir(dp) and dp != ENGINE_OUT:
+        for dp, dn, fn in os.walk(run_dir, topdown=False):
+            if os.path.isdir(dp) and not os.listdir(dp) and dp != run_dir:
                 try: os.rmdir(dp)
                 except Exception: pass
     return found
 
 
-def launch(debug=False):
+def launch(debug=False, state=None, lock_state=True):
+    """state: preselect this state code (per-state launcher notebooks).
+    lock_state: when a state is given, disable the selector so a run cannot be
+    started for the wrong state by accident."""
     try:
         import ipywidgets as widgets
     except ModuleNotFoundError:
@@ -184,9 +262,19 @@ def launch(debug=False):
         return max(lo, min(hi, w))
 
     # ---------- STATE (single-select) ----------
+    _pre = state if state in states else None
+    if state and not _pre:
+        display(HTML(f"<div style='color:#c00'>launch(state={state!r}): unknown state - "
+                     f"known: {', '.join(scodes)}</div>"))
+    _locked = bool(_pre and lock_state)
+    # A per-state notebook shows ONLY its own state. Listing all ten with nine greyed
+    # out is noise, and an editable list is how someone runs the wrong state by accident.
+    _opts = ([(f"{states[_pre]['name']} ({states[_pre]['tenant_id']})", _pre)] if _locked
+             else [(f"{states[c]['name']} ({states[c]['tenant_id']})", c) for c in scodes])
     st_radio = widgets.RadioButtons(
-        options=[(f"{states[c]['name']} ({states[c]['tenant_id']})", c) for c in scodes],
-        value=(scodes[0] if scodes else None), description="State:",
+        options=_opts,
+        value=(_pre or (scodes[0] if scodes else None)), description="State:",
+        disabled=_locked,
         layout=widgets.Layout(width="auto"))
 
     # ---------- REPORTS (dynamic per state) ----------
@@ -207,7 +295,10 @@ def launch(debug=False):
 
     def _rsync(ch):
         if g["on"]: return
+        g["on"] = True
         rp_all.value = all(k.value for _r, k in rp_state["chk"]) if rp_state["chk"] else False
+        g["on"] = False
+        _refresh_modes()
 
     def _rebuild_reports(*_):
         names = _reports_for(st_radio.value)
@@ -218,22 +309,60 @@ def launch(debug=False):
         rp_state["chk"] = list(zip(names, chk))
         rp_box.children = chk
         g["on"] = True; rp_all.value = False; g["on"] = False
+        _refresh_modes()
 
     def _rp_all(ch):
         if g["on"]: return
         g["on"] = True
         for _r, k in rp_state["chk"]: k.value = ch["new"]
         g["on"] = False
+        _refresh_modes()
     rp_all.observe(_rp_all, names="value")
 
     # ---------- PERIOD ----------
-    period_mode = widgets.RadioButtons(options=[("By cycle", "cycle"), ("Custom date range", "date")],
-                     value="cycle", description="Period:", layout=widgets.Layout(width="auto"))
+    # Which period types are offered depends on the ticked report(s):
+    #   normal reports -> By cycle + Custom date range
+    #   Cohort Report  -> All cycles (whole campaign) + Custom date range (no cycle option)
+    # Declared per report as "period_modes" in reports_config.json; default is cycle + date.
+    # With several reports ticked, only modes common to ALL of them are offered.
+    def _modes_of(r):
+        pm = (catalog.get(r) or {}).get("period_modes") or _DEFAULT_MODES
+        return [m for m in _MODE_ORDER if m in pm]
+
+    def _allowed_modes():
+        ticked = [r for r, k in rp_state["chk"] if k.value]
+        if not ticked:
+            return list(_DEFAULT_MODES)
+        return [m for m in _MODE_ORDER if all(m in _modes_of(r) for r in ticked)]
+
+    _mode_cache = {"opts": list(_DEFAULT_MODES)}
+    mode_note = widgets.HTML("")
+    period_mode = widgets.RadioButtons(
+        options=[(_MODE_LABELS[m], m) for m in _DEFAULT_MODES],
+        value="cycle", description="Period:", layout=widgets.Layout(width="auto"))
+
+    def _refresh_modes(*_):
+        allowed = _allowed_modes()
+        note = ""
+        if not allowed:
+            allowed = ["date"]
+            note = ("<span style='color:#b8860b'>The ticked reports need different period types "
+                    "- run them separately. Showing Custom date range only.</span>")
+        mode_note.value = note
+        if allowed == _mode_cache["opts"]:
+            return
+        cur = period_mode.value
+        _mode_cache["opts"] = list(allowed)
+        period_mode.options = [(_MODE_LABELS[m], m) for m in allowed]
+        period_mode.value = cur if cur in allowed else allowed[0]
     load_btn   = widgets.Button(description="Load cycles", icon="refresh", layout=widgets.Layout(width="150px"))
     cyc_all    = widgets.Checkbox(value=False, description="Select All Cycles", indent=False)
     cyc_box    = widgets.Box([], layout=widgets.Layout(display="flex", flex_flow="row wrap", overflow="visible", margin="0 0 0 22px"))
     cyc_status = widgets.HTML("")
     cyc_state  = {"boxes": [], "found": {}}
+    all_note   = widgets.HTML(
+        "<span style='color:#555'>Runs over <b>every cycle</b> of the campaign in one file "
+        "(no cycle filter, no date limit).</span>")
     s = widgets.DatePicker(description="From:", value=d0)
     e = widgets.DatePicker(description="To:", value=d1)
 
@@ -354,7 +483,8 @@ def launch(debug=False):
                               icon="stop", disabled=True,
                               layout=widgets.Layout(width="220px", height="40px"))
     # shared between the widget thread (Stop) and the worker thread (the run)
-    RUN = {"proc": None, "stop": False, "busy": False}
+    RUN = {"proc": None, "stop": False, "busy": False,
+           "slot": None, "run_id": None, "run_dir": None}
     progress_area = widgets.VBox([]); out = widgets.Output()
 
     def _row(text):
@@ -367,12 +497,14 @@ def launch(debug=False):
         return lbl, bar, filesw
 
     cyc_group  = widgets.VBox([widgets.HBox([load_btn, cyc_status]), cyc_all, cyc_box])
+    all_group  = widgets.VBox([all_note])
     date_group = widgets.VBox([widgets.HBox([s, e])])
     def _apply_mode(*_):
-        oncyc = (period_mode.value == "cycle")
-        cyc_group.layout.display  = "" if oncyc else "none"
-        date_group.layout.display = "none" if oncyc else ""
-        if oncyc and st_radio.value and not cyc_state["boxes"]:
+        m = period_mode.value
+        cyc_group.layout.display  = "" if m == "cycle" else "none"
+        all_group.layout.display  = "" if m == "all" else "none"
+        date_group.layout.display = "" if m == "date" else "none"
+        if m == "cycle" and st_radio.value and not cyc_state["boxes"]:
             _load_cycles()
     period_mode.observe(_apply_mode, names="value")
 
@@ -389,6 +521,11 @@ def launch(debug=False):
             sel_reports = [r for r, k in rp_state["chk"] if k.value]
             if not sc: log("Pick a state."); return
             if not sel_reports: log("Tick at least one report."); return
+            _bad_mode = [r for r in sel_reports if period_mode.value not in _modes_of(r)]
+            if _bad_mode:
+                log(f"'{_MODE_LABELS[period_mode.value]}' is not available for: " + ", ".join(_bad_mode))
+                log("Untick them or choose a different period.")
+                return
             _gents = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             def _dms(ms): return (datetime.datetime.fromtimestamp(ms / 1000.0, datetime.timezone.utc).strftime("%Y-%m-%d") if ms else "NA")
             selc = []
@@ -400,22 +537,49 @@ def launch(debug=False):
                 _los = [_fnd[c][0] for c in selc if _fnd.get(c) and _fnd[c][0] is not None]
                 _his = [_fnd[c][1] for c in selc if _fnd.get(c) and _fnd[c][1] is not None]
                 rng = (f"{_dms(min(_los))}_TO_{_dms(max(_his))}__gen_{_gents}" if _los and _his else f"gen_{_gents}")
-                json.dump({"start_date": "2000-01-01 00:00:00+0100", "end_date": "2099-12-31 23:59:59+0100"}, open(DATECFG, "w"), indent=2)
+                # cycle mode: the window is deliberately wide open, the cycle does the scoping
+                _start, _end = "2000-01-01 00:00:00+0100", "2099-12-31 23:59:59+0100"
+            elif period_mode.value == "all":
+                # Whole campaign, every cycle: no cycle filter (CYCLES empty), wide-open date window.
+                CYCLES_ENV = ""
+                rng = f"ALL_CYCLES__gen_{_gents}"
+                _start, _end = "2000-01-01 00:00:00+0100", "2099-12-31 23:59:59+0100"
             else:
                 if not (s.value and e.value): log("Please pick both dates."); return
                 if e.value < s.value: log("'To' date is before 'From' date."); return
                 sstr = s.value.strftime("%Y-%m-%d"); estr = e.value.strftime("%Y-%m-%d")
                 rng = f"{sstr}_TO_{estr}__gen_{_gents}"; CYCLES_ENV = ""
-                json.dump({"start_date": f"{sstr} 00:00:00+0100", "end_date": f"{estr} 23:59:59+0100"}, open(DATECFG, "w"), indent=2)
+                _start, _end = f"{sstr} 00:00:00+0100", f"{estr} 23:59:59+0100"
             try:
                 json.dump({"state": sc, "reports": sel_reports, "mode": period_mode.value, "cycles": selc,
                            "from": s.value.strftime("%Y-%m-%d") if s.value else "",
-                           "to": e.value.strftime("%Y-%m-%d") if e.value else ""}, open(STATE_FILE, "w"), indent=2)
+                           "to": e.value.strftime("%Y-%m-%d") if e.value else ""},
+                          open(_state_file(sc), "w"), indent=2)
             except Exception: pass
             info = states[sc]; tag = f"{info['name']} ({info['tenant_id']})"
             if not info.get("campaign_number"):
                 log(f"{tag}: skipped - no campaign_number"); return
-            env = dict(os.environ); env["STATE_CODE"] = sc; env["CYCLES"] = CYCLES_ENV
+            # Everything this run needs travels in the environment and in its OWN
+            # directory. Nothing is passed through a file shared with other runs.
+            run_id  = f"{sc}_{_gents}_{os.getpid()}"
+            run_dir = os.path.join(RUNS_DIR, run_id)
+            os.makedirs(run_dir, exist_ok=True)
+            RUN["run_id"] = run_id; RUN["run_dir"] = run_dir
+            env = dict(os.environ)
+            env["STATE_CODE"]        = sc
+            env["CYCLES"]            = CYCLES_ENV
+            env["REPORT_START_DATE"] = _start
+            env["REPORT_END_DATE"]   = _end
+            env["REPORT_OUT_DIR"]    = run_dir
+            _weight = "heavy" if any(r in HEAVY_REPORTS for r in sel_reports) else "light"
+            _ok, _nheavy = _slot_acquire(run_id, _weight, sc)
+            if not _ok:
+                shutil.rmtree(run_dir, ignore_errors=True)
+                log(f"Waiting: {_nheavy} large report(s) already running (limit {MAX_HEAVY}).")
+                log("The pod has 16 GiB and no swap - a third large report would kill every")
+                log("user's session. Press Generate again once one finishes.")
+                return
+            RUN["slot"] = run_id
             ntot = len(sel_reports)
             progress_area.children = (widgets.HTML(
                 f"<b>State:</b> {tag} &nbsp;|&nbsp; <b>{ntot}</b> report(s) "
@@ -459,7 +623,7 @@ def launch(debug=False):
                     finally: os.chdir(prev)
                     if RUN["stop"]: break
                 if RUN["stop"]:
-                    gone = _purge_staging()
+                    gone = _purge_staging(run_dir)
                     bar.bar_style = "warning"; bar.value = 0
                     lbl.value = (f"<b style='color:#b8860b'>&#9632; {idx}/{ntot} &nbsp; {r}"
                                  f" - STOPPED by user</b>")
@@ -471,7 +635,7 @@ def launch(debug=False):
                         rows[rr][0].value = (f"<b>{j}/{ntot} &nbsp; {rr}</b> &nbsp; "
                                              f"<span style='color:#999'>&#9866; skipped (stopped)</span>")
                     break
-                _collect_outputs(sc, rng, made)
+                _collect_outputs(sc, rng, made, run_dir)
                 files = made[before:]; bar.value = 100
                 if files:
                     bar.bar_style = "success"
@@ -489,6 +653,12 @@ def launch(debug=False):
         except Exception as ex:
             out.append_stdout(f"run failed: {type(ex).__name__}: {ex}\n")
         finally:
+            if RUN.get("slot"):
+                _slot_release(RUN["slot"]); RUN["slot"] = None
+            rd = RUN.get("run_dir")
+            if rd:
+                shutil.rmtree(rd, ignore_errors=True)   # staging is transient, never storage
+                RUN["run_dir"] = None
             RUN["busy"] = False; RUN["proc"] = None
             btn.disabled = False; stop_btn.disabled = True
 
@@ -514,12 +684,12 @@ def launch(debug=False):
     stop_btn.on_click(stop)
 
     # ---------- restore last selections ----------
-    try: _saved = json.load(open(STATE_FILE))
+    try: _saved = json.load(open(_state_file(st_radio.value)))
     except Exception: _saved = {}
     _saved_cycles = _saved.get("cycles", []) if _saved else []
     if _saved:
-        if _saved.get("state") in states: st_radio.value = _saved["state"]
-        if _saved.get("mode") in ("cycle", "date"): period_mode.value = _saved["mode"]
+        # a locked/preselected notebook must never be moved to another state by saved state
+        if not _pre and _saved.get("state") in states: st_radio.value = _saved["state"]
         try:
             if _saved.get("from"): s.value = datetime.datetime.strptime(_saved["from"], "%Y-%m-%d").date()
             if _saved.get("to"):   e.value = datetime.datetime.strptime(_saved["to"], "%Y-%m-%d").date()
@@ -531,6 +701,9 @@ def launch(debug=False):
         for r, k in rp_state["chk"]:
             if r in _saved["reports"]: k.value = True
         g["on"] = False
+    _refresh_modes()
+    if _saved.get("mode") in _mode_cache["opts"]:
+        period_mode.value = _saved["mode"]
 
     # ---------- display ----------
     display(HTML("<style>.widget-radio-box{flex-direction:row !important;flex-wrap:wrap;} "
@@ -538,13 +711,19 @@ def launch(debug=False):
                  "a.dlbtn:hover{background:#9a3412 !important;} "
                  "a.dlbtn:active{background:#7c2d12 !important;}</style>"
                  f"<h2 style='margin:2px 0'>{ctype} Report Generator</h2>"
-                 "<p style='margin:0 0 8px;color:#555'>Pick <b>one state</b>, tick its report(s), choose cycle(s) or a "
-                 "date range, then <b>Generate report</b>.</p>"))
-    display(HTML("<b>State</b>")); display(st_radio)
+                 "<p style='margin:0 0 8px;color:#555'>Pick <b>one state</b>, tick its report(s), choose cycle(s), "
+                 "all cycles, or a date range, then <b>Generate report</b>.</p>"))
+    if _locked:
+        _si = states[_pre]
+        display(HTML(f"<b>State</b> &nbsp; <span style='font-size:15px;color:#127a12'>"
+                     f"<b>{_si['name']}</b> ({_si['tenant_id']})</span>"
+                     f"<span style='color:#888'> &nbsp;- fixed for this notebook</span>"))
+    else:
+        display(HTML("<b>State</b>")); display(st_radio)
     display(HTML("<b>Reports</b> <span style='color:#888'>(for the selected state)</span>"))
     display(widgets.VBox([rp_all, rp_box]))
-    display(HTML("<b>Reporting period</b> <span style='color:#888'>(pick one)</span>")); display(period_mode)
-    display(cyc_group); display(date_group)
+    display(HTML("<b>Reporting period</b> <span style='color:#888'>(pick one)</span>")); display(period_mode); display(mode_note)
+    display(cyc_group); display(all_group); display(date_group)
     display(dbg); display(widgets.HBox([btn, stop_btn]))
     display(HTML("<hr style='margin:8px 0'><b>Progress</b>")); display(progress_area); display(out)
     _apply_mode()
